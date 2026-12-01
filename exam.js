@@ -213,14 +213,22 @@ async function resolveStudentColumns() {
         });
     }
 
+    const usedColIds = new Set();
     const findColId = (matcher, fallbackId) => {
-        const idx = labels.findIndex(matcher);
-        if (idx !== -1 && cols[idx]) return cols[idx].id;
-        return cols.some(c => c.id === fallbackId) ? fallbackId : null;
+        const idx = labels.findIndex((h, i) => cols[i] && !usedColIds.has(cols[i].id) && matcher(h));
+        if (idx !== -1 && cols[idx]) {
+            usedColIds.add(cols[idx].id);
+            return cols[idx].id;
+        }
+        if (!usedColIds.has(fallbackId) && cols.some(c => c.id === fallbackId)) {
+            usedColIds.add(fallbackId);
+            return fallbackId;
+        }
+        return null;
     };
 
     studentColumns = {
-        idCol: findColId(h => h === 'id' || h.includes('student id') || h === 'student_id' || h.includes('roll'), 'A'),
+        idCol: findColId(h => h === 'id' || h === 'student id' || h === 'student_id' || h.includes('roll'), 'A'),
         nameCol: findColId(h => h === 'name' || h.includes('student name') || h.includes('name'), 'B'),
         classCol: findColId(h => h === 'class' || h.includes('class') || h.includes('grade') || h.includes('std'), 'C'),
         codeCol: findColId(h => h === 'code' || h.includes('code') || h.includes('pass') || h.includes('pin'), 'D')
@@ -268,16 +276,13 @@ async function verifyStudentId() {
 
     try {
         const cols = await resolveStudentColumns();
-        const selectCols = [cols.idCol, cols.nameCol, cols.classCol].filter(Boolean);
+        const selectCols = [...new Set([cols.idCol, cols.nameCol, cols.classCol].filter(Boolean))];
         const table = await fetchGvizTable(`select ${selectCols.join(', ')}`, STUDENT_SHEET_ID);
-        const { labels, rows } = parseTableRowsWithLabels(table);
+        const { rows } = parseTableRowsWithLabels(table);
 
-        const idIdx = Math.max(0, labels.findIndex(h => h === 'id' || h.includes('student id') || h === 'student_id' || h.includes('roll')));
-        const nameIdx = labels.findIndex(h => h === 'name' || h.includes('student name') || h.includes('name'));
-        const classIdx = labels.findIndex(h => h === 'class' || h.includes('class') || h.includes('grade') || h.includes('std'));
-
-        const resolvedNameIdx = nameIdx !== -1 ? nameIdx : 1;
-        const resolvedClassIdx = classIdx !== -1 ? classIdx : 2;
+        const idIdx = selectCols.indexOf(cols.idCol);
+        const nameIdx = selectCols.indexOf(cols.nameCol);
+        const classIdx = selectCols.indexOf(cols.classCol);
 
         const normalizedTarget = enteredId.toLowerCase();
         const matchedRow = rows.find(row => {
@@ -291,8 +296,8 @@ async function verifyStudentId() {
         }
 
         const matchedId = getRowCellValue(matchedRow, idIdx);
-        const matchedName = getRowCellValue(matchedRow, resolvedNameIdx) || 'Student';
-        const matchedClass = getRowCellValue(matchedRow, resolvedClassIdx) || '-';
+        const matchedName = nameIdx !== -1 ? (getRowCellValue(matchedRow, nameIdx) || 'Student') : 'Student';
+        const matchedClass = classIdx !== -1 ? (getRowCellValue(matchedRow, classIdx) || '-') : '-';
 
         pendingStudent = {
             id: matchedId,
@@ -341,18 +346,17 @@ async function verifyStudentCode() {
             throw new Error('Code column not found in student sheet.');
         }
 
-        const selectCols = [cols.idCol, cols.codeCol].filter(Boolean);
+        const selectCols = [...new Set([cols.idCol, cols.codeCol].filter(Boolean))];
         const table = await fetchGvizTable(`select ${selectCols.join(', ')}`, STUDENT_SHEET_ID);
-        const { labels, rows } = parseTableRowsWithLabels(table);
+        const { rows } = parseTableRowsWithLabels(table);
 
-        const idIdx = Math.max(0, labels.findIndex(h => h === 'id' || h.includes('student id') || h === 'student_id' || h.includes('roll')));
-        const codeIdx = labels.findIndex(h => h === 'code' || h.includes('code') || h.includes('pass') || h.includes('pin'));
-        const resolvedCodeIdx = codeIdx !== -1 ? codeIdx : (selectCols.length - 1);
+        const idIdx = selectCols.indexOf(cols.idCol);
+        const codeIdx = selectCols.indexOf(cols.codeCol);
 
         const targetId = pendingStudent.id.toLowerCase();
         const isValid = rows.some(row => {
             const rowId = getRowCellValue(row, idIdx);
-            const rowCode = getRowCellValue(row, resolvedCodeIdx);
+            const rowCode = getRowCellValue(row, codeIdx);
             return rowId && rowId.toLowerCase() === targetId && rowCode === enteredCode;
         });
 
@@ -414,10 +418,18 @@ async function resolveSheetColumns() {
         });
     }
 
+    const usedColIds = new Set();
     const findColId = (matcher, fallbackId) => {
-        const idx = labels.findIndex(matcher);
-        if (idx !== -1 && cols[idx]) return cols[idx].id;
-        return cols.some(c => c.id === fallbackId) ? fallbackId : null;
+        const idx = labels.findIndex((h, i) => cols[i] && !usedColIds.has(cols[i].id) && matcher(h));
+        if (idx !== -1 && cols[idx]) {
+            usedColIds.add(cols[idx].id);
+            return cols[idx].id;
+        }
+        if (!usedColIds.has(fallbackId) && cols.some(c => c.id === fallbackId)) {
+            usedColIds.add(fallbackId);
+            return fallbackId;
+        }
+        return null;
     };
 
     const qIdCol = findColId(h => h === 'qid' || h === 'id', 'A');
@@ -455,7 +467,7 @@ async function fetchExamQuestions() {
         sheetColumns = await resolveSheetColumns();
 
         // Fetch only question, option, and marking columns (exclude answer column before submission)
-        const selectCols = [
+        const selectCols = [...new Set([
             sheetColumns.qIdCol,
             sheetColumns.questionCol,
             sheetColumns.optACol,
@@ -464,7 +476,7 @@ async function fetchExamQuestions() {
             sheetColumns.optDCol,
             sheetColumns.correctCol,
             sheetColumns.incorrectCol
-        ].filter(Boolean);
+        ].filter(Boolean))];
 
         const table = await fetchGvizTable(`select ${selectCols.join(', ')}`);
         examQuestions = parseExamQuestionsTable(table);
@@ -797,7 +809,7 @@ async function fetchAndApplyAnswers() {
         throw new Error('Answer column not found in sheet.');
     }
 
-    const selectCols = [sheetColumns.qIdCol, sheetColumns.questionCol, sheetColumns.ansCol].filter(Boolean);
+    const selectCols = [...new Set([sheetColumns.qIdCol, sheetColumns.questionCol, sheetColumns.ansCol].filter(Boolean))];
     const table = await fetchGvizTable(`select ${selectCols.join(', ')}`);
     if (!table || !table.rows) return;
 
