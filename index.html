@@ -6,7 +6,18 @@
     <title>Study Material Explorer</title>
     <!-- Font Awesome for Folder & Document Icons -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <!-- Apply saved theme before first paint (avoids a light-mode flash) -->
+    <script>
+        try {
+            var t = localStorage.getItem('preferred-theme');
+            if (t === 'light' || t === 'dark') {
+                document.documentElement.setAttribute('data-theme', t);
+                document.documentElement.style.colorScheme = t;
+            }
+        } catch (e) { /* storage blocked: fall back to system theme */ }
+    </script>
     <link rel="stylesheet" href="style.css">
+    <script src="common.js"></script>
     <script src="app.js"></script>
 </head>
 <body>
@@ -81,7 +92,7 @@
         <div id="fallback-banner" class="notice-banner hidden">
             <div class="notice-banner-text">
                 <h3><i class="fa-solid fa-circle-info"></i> Showing Sample Folders (Live Sheet Unreachable)</h3>
-                <p id="fallback-reason">Make sure your Google Sheet is shared as <strong>"Anyone with the link can view"</strong> to load live rows.</p>
+                <p id="fallback-reason">The directory could not be loaded from the server.</p>
             </div>
             <button type="button" class="action-btn" onclick="fetchSheetData()">
                 <i class="fa-solid fa-rotate-right"></i> Retry Live Sheet
