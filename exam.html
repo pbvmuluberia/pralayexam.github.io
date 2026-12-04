@@ -167,7 +167,7 @@
         <div id="exam-empty-view" class="empty-state hidden">
             <i class="fa-regular fa-file-lines"></i>
             <h3>No questions found</h3>
-            <p id="exam-empty-msg">This set's Google Sheet does not have any questions yet.</p>
+            <p id="exam-empty-msg">This set does not have any questions yet.</p>
             <div class="empty-actions">
                 <button type="button" class="action-btn" onclick="retryExamLoad()">
                     <i class="fa-solid fa-rotate-right"></i> Refresh
@@ -182,7 +182,7 @@
         <section id="exam-result-card" class="result-summary-card hidden">
             <div class="result-summary-header">
                 <div>
-                    <span class="result-tag">Exam Submitted</span>
+                    <span id="result-tag" class="result-tag">Exam Submitted</span>
                     <h3>Your Result</h3>
                 </div>
                 <div class="result-actions">

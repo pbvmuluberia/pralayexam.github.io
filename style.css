@@ -1790,3 +1790,20 @@
 a {
   text-decoration: none;
 }
+
+        /* Review of a submitted attempt: label on the student's pick / the correct option */
+        .option-tag {
+            margin-left: auto;
+            flex-shrink: 0;
+            align-self: center;
+            font-size: 0.75rem;
+            font-weight: 700;
+            padding: 2px 10px;
+            border-radius: 999px;
+            border: 1px solid currentColor;
+            white-space: nowrap;
+            color: var(--text-color-secondary);
+        }
+
+        .option-choice.correct-answer .option-tag { color: var(--sucess-color); }
+        .option-choice.wrong-answer .option-tag { color: var(--error-color); }

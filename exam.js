@@ -4,12 +4,20 @@ let examQuestions = [];
 let currentQuestionIndex = 0;
 let userAnswers = {}; // { questionIndex: 'A' | 'B' | 'C' | 'D' }
 let isSubmitted = false;
+let reviewOnly = false;     // a reopened, already-submitted set: shown on screen only, never saved to this browser
 let isSubmitting = false;   // a submit request is in flight
 let isVerifying = false;    // a verifyStudentId request is in flight
 let isStarting = false;     // a startExam request is in flight
 let timeExpired = false;    // the timer reached zero: answers are locked
 let examSheetId = '';
 let examToken = '';         // optional session token issued by the server at startExam
+let autosaveTimer = null;     // periodic save of answers to the server (safety net for time-up auto-submit)
+let progressVersion = 0;      // bumps on every answer change
+let savedVersion = 0;         // last version the server confirmed
+let savingProgress = false;
+let timeUpRetries = 0;        // automatic re-submits after a failed time-up submit
+let warnedFiveMin = false;
+let warnedOneMin = false;
 let attemptClosed = false;    // the server rejected/closed this attempt: never re-save or resubmit it
 let examAttemptId = '';     // identifies one attempt, so tabs can tell "mine" from "someone else's"
 let pendingStudent = null;
@@ -46,7 +54,15 @@ window.addEventListener('DOMContentLoaded', () => {
 });
 
 window.addEventListener('pagehide', () => {
+    flushProgressBeacon();
     saveExamState(lastScoreSummary);
+});
+
+// Back online after time ran out: submit right away instead of waiting for the next retry.
+window.addEventListener('online', () => {
+    if (timeExpired && !isSubmitted && !isSubmitting && !attemptClosed && examQuestions.length > 0) {
+        submitExam({ timedOut: true });
+    }
 });
 
 // Warn before leaving mid-exam: leaving and reopening the exam ends the attempt.
@@ -78,7 +94,11 @@ window.addEventListener('storage', (e) => {
 
 // Browsers throttle timers in background tabs; re-sync the clock as soon as the tab is visible.
 document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && examTimerInterval) tickExamTimer();
+    if (document.hidden) {
+        flushProgressBeacon(); // tab switched/closed on a phone: push the latest answers now
+    } else if (examTimerInterval) {
+        tickExamTimer();
+    }
 });
 
 function setupModalFocusTrap() {
@@ -133,7 +153,7 @@ function isPageReload() {
 }
 
 function saveExamState(scoreSummary = null) {
-    if (!examSheetId || examQuestions.length === 0 || attemptClosed) return;
+    if (!examSheetId || examQuestions.length === 0 || attemptClosed || reviewOnly) return;
 
     // Another tab may already have submitted this attempt; never overwrite that with stale state.
     if (!isSubmitted) {
@@ -397,9 +417,14 @@ async function fetchExamQuestions() {
         currentQuestionIndex = 0;
         userAnswers = {};
         isSubmitted = false;
+        reviewOnly = false;
         isSubmitting = false;
         timeExpired = false;
         attemptClosed = false;
+        progressVersion = 0;
+        savedVersion = 0;
+        savingProgress = false;
+        timeUpRetries = 0;
         examAttemptId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 
         if (examQuestions.length === 0) {
@@ -417,6 +442,7 @@ async function fetchExamQuestions() {
         renderQuestion(0);
         // The server decides the duration (and checks it again on submit).
         startExamTimer(Number(data.durationSeconds) > 0 ? Number(data.durationSeconds) : examQuestions.length * 60);
+        startAutosave(Number(data.autosaveSeconds) || 0);
     } catch (error) {
         console.error('Failed to load exam sheet:', error);
         const code = error.code || '';
@@ -427,10 +453,11 @@ async function fetchExamQuestions() {
             showAlreadySubmitted(error);
         } else if (code === 'ATTEMPT_IN_PROGRESS') {
             showErrorState(error.message, { title: 'Exam Already In Progress', statusText: 'In Progress' });
-        } else if (code === 'SHEET_NOT_ALLOWED' || code === 'NOT_ELIGIBLE') {
+        } else if (code === 'SHEET_NOT_ALLOWED' || code === 'NOT_ELIGIBLE' || code === 'WRONG_CLASS') {
+            const blocked = code === 'NOT_ELIGIBLE' || code === 'WRONG_CLASS';
             showErrorState(error.message, { retryable: false,
-                title: code === 'NOT_ELIGIBLE' ? 'Not Eligible' : 'Exam Not Available',
-                statusText: code === 'NOT_ELIGIBLE' ? 'Not Eligible' : 'Not Available' });
+                title: code === 'WRONG_CLASS' ? 'Wrong Class' : blocked ? 'Not Eligible' : 'Exam Not Available',
+                statusText: code === 'WRONG_CLASS' ? 'Wrong Class' : blocked ? 'Not Eligible' : 'Not Available' });
         } else if (needsCodeAgain) {
             if (pendingStudent) {
                 // Stay on the code step so the student can retype it.
@@ -454,17 +481,60 @@ async function fetchExamQuestions() {
     }
 }
 
-// The server says this student already used this set: show the earlier result (without the answer review).
+// The server says this student already submitted this set: show the earlier result and, when the server sent it,
+// their own answers next to the key so they can review the attempt (no new attempt is started).
 function showAlreadySubmitted(error) {
-    const result = error.data && error.data.result;
-    if (result) {
-        updateStatus('demo', 'Already Submitted');
-        renderScoreSummary(result);
-        document.getElementById('view-answers-btn').classList.add('hidden');
-        showToast(error.message);
-    } else {
+    const data = error.data || {};
+    const result = data.result;
+    if (!result) {
         showErrorState(error.message, { retryable: false, title: 'Exam Already Attempted', statusText: 'Already Attempted' });
+        return;
     }
+
+    const review = data.review;
+    const reviewQuestions = review && Array.isArray(review.questions) ? review.questions : [];
+    const summary = {
+        score: Number(result.score) || 0,
+        correctCount: Number(result.correctCount) || 0,
+        incorrectCount: Number(result.incorrectCount) || 0,
+        unansweredCount: Number(result.unansweredCount) || 0,
+        ungradedCount: Number(result.ungradedCount) || 0
+    };
+
+    if (reviewQuestions.length > 0) {
+        // Sheet order (the shuffled order of the original attempt is not stored); options stay in their original A-D slots.
+        examQuestions = reviewQuestions.map((q) => ({
+            id: q.id,
+            question: q.question,
+            rawOptions: q.rawOptions || {},
+            correctMark: q.correctMark,
+            incorrectMark: q.incorrectMark,
+            options: { ...(q.rawOptions || {}) },
+            originalToDisplay: { A: 'A', B: 'B', C: 'C', D: 'D' },
+            answer: OPTION_KEYS.includes(q.ans) ? q.ans : ''
+        }));
+        userAnswers = {};
+        reviewQuestions.forEach((q, idx) => {
+            if (OPTION_KEYS.includes(q.chosen)) userAnswers[idx] = q.chosen;
+        });
+
+        currentQuestionIndex = 0;
+        isSubmitted = true;
+        isSubmitting = false;
+        timeExpired = false;
+        attemptClosed = false;
+        examToken = '';
+        examAttemptId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+        lastScoreSummary = summary;
+        reviewOnly = true; // the answer key stays on screen only: a page reload asks for the code again
+        clearExamState();
+        renderQuestionPalette();
+    }
+
+    updateStatus('demo', 'Already Submitted');
+    renderScoreSummary(summary, review && review.status ? review.status : 'Submitted');
+    document.getElementById('view-answers-btn').classList.toggle('hidden', reviewQuestions.length === 0);
+    showToast(error.message);
 }
 
 function showErrorState(message, { retryable = true, title = 'Unable to Load Exam Sheet', statusText = 'Load Failed' } = {}) {
@@ -604,7 +674,8 @@ function renderQuestion(index) {
     const selectedOption = userAnswers[index] || '';
     const locked = isAnswerLocked();
 
-    document.getElementById('question-counter').textContent = `Question ${index + 1} of ${examQuestions.length}`;
+    const notAnsweredNote = isSubmitted && !selectedOption ? ' \u00b7 Not answered' : '';
+    document.getElementById('question-counter').textContent = `Question ${index + 1} of ${examQuestions.length}${notAnsweredNote}`;
     document.getElementById('question-text').textContent = item.question;
 
     const marksEl = document.getElementById('question-marks');
@@ -643,9 +714,19 @@ function renderQuestion(index) {
             }
         }
 
+        let reviewTag = '';
+        if (isSubmitted) {
+            const isChosen = selectedOption === key;
+            const isCorrectKey = Boolean(item.answer) && key === item.answer;
+            if (isChosen && isCorrectKey) reviewTag = 'Your answer \u00b7 Correct';
+            else if (isChosen) reviewTag = 'Your answer';
+            else if (isCorrectKey) reviewTag = 'Correct answer';
+        }
+
         btn.innerHTML = `
             <span class="option-key">${key}</span>
             <span class="option-value">${escapeHtml(optText !== '' ? optText : `Option ${key}`)}</span>
+            ${reviewTag ? `<span class="option-tag">${reviewTag}</span>` : ''}
         `;
         btn.onclick = () => selectOption(key);
         optionsList.appendChild(btn);
@@ -700,6 +781,8 @@ function startExamTimer(durationSeconds) {
     examDurationSeconds = Math.max(0, durationSeconds);
     examDeadline = Date.now() + examDurationSeconds * 1000;
     timeExpired = false;
+    warnedFiveMin = false;
+    warnedOneMin = false;
 
     const pillEl = document.getElementById('exam-timer-pill');
     if (pillEl) {
@@ -713,6 +796,15 @@ function startExamTimer(durationSeconds) {
 function tickExamTimer() {
     remainingSeconds = Math.max(0, Math.ceil((examDeadline - Date.now()) / 1000));
     updateTimerDisplay();
+
+    if (!warnedFiveMin && examDurationSeconds > 600 && remainingSeconds > 0 && remainingSeconds <= 300) {
+        warnedFiveMin = true;
+        showToast('5 minutes left. The exam submits automatically when time is up.');
+    }
+    if (!warnedOneMin && examDurationSeconds > 180 && remainingSeconds > 0 && remainingSeconds <= 60) {
+        warnedOneMin = true;
+        showToast('1 minute left!');
+    }
 
     if (remainingSeconds <= 0 && !timeExpired) {
         timeExpired = true;
@@ -730,12 +822,96 @@ function stopExamTimer() {
         clearInterval(examTimerInterval);
         examTimerInterval = null;
     }
+    stopAutosave();
+}
+
+/* ---------- Autosave (so the server can auto-submit even if this browser disappears) ---------- */
+function startAutosave(seconds) {
+    stopAutosave();
+    if (seconds > 0) autosaveTimer = setInterval(saveProgressNow, seconds * 1000);
+}
+
+function stopAutosave() {
+    if (autosaveTimer) {
+        clearInterval(autosaveTimer);
+        autosaveTimer = null;
+    }
+}
+
+// The server's clock is the authority: adopt its remaining time so changing the device clock cannot add minutes.
+function syncDeadlineFromServer(serverRemainingSeconds) {
+    const remaining = Number(serverRemainingSeconds);
+    if (!Number.isFinite(remaining)) return;
+    const serverDeadline = Date.now() + remaining * 1000;
+    if (Math.abs(serverDeadline - examDeadline) > 2000) {
+        examDeadline = serverDeadline;
+        if (examTimerInterval) tickExamTimer();
+    }
+}
+
+async function saveProgressNow() {
+    if (savingProgress || progressVersion === savedVersion) return;
+    if (!examToken || examQuestions.length === 0 || isSubmitted || isSubmitting || attemptClosed) return;
+
+    const sentVersion = progressVersion;
+    savingProgress = true;
+    try {
+        const data = await callAppsScript({
+            action: 'saveProgress',
+            studentId: verifiedStudent?.id || '',
+            token: examToken,
+            answers: buildAnswersPayload()
+        });
+        savedVersion = Math.max(savedVersion, sentVersion);
+        syncDeadlineFromServer(data.remainingSeconds);
+    } catch (error) {
+        if (['ALREADY_SUBMITTED', 'ATTEMPT_EXPIRED', 'ATTEMPT_RESET', 'INVALID_TOKEN'].includes(error.code)) {
+            // The server says this attempt is over (time up, already submitted, or reset): settle it now.
+            stopAutosave();
+            if (!isSubmitting && !isSubmitted) {
+                timeExpired = true;
+                stopExamTimer();
+                submitExam({ timedOut: true });
+            }
+        } else {
+            console.warn('Autosave failed (will retry):', error.message); // offline blips are fine
+        }
+    } finally {
+        savingProgress = false;
+    }
+}
+
+// Last-chance save when the page is closed or hidden (fire-and-forget).
+function flushProgressBeacon() {
+    if (!examToken || examQuestions.length === 0 || isSubmitted || isSubmitting || attemptClosed) return;
+    if (progressVersion === savedVersion || !navigator.sendBeacon) return;
+    try {
+        const body = JSON.stringify({
+            action: 'saveProgress',
+            studentId: verifiedStudent?.id || '',
+            token: examToken,
+            answers: buildAnswersPayload()
+        });
+        navigator.sendBeacon(APPS_SCRIPT_URL, new Blob([body], { type: 'text/plain;charset=utf-8' }));
+    } catch (error) { /* best effort */ }
+}
+
+// After a failed time-up submit, keep trying on our own (the student may be offline for a moment).
+function scheduleTimeUpRetry() {
+    if (timeUpRetries >= 6) return;
+    timeUpRetries++;
+    setTimeout(() => {
+        if (!isSubmitted && !isSubmitting && !attemptClosed && examQuestions.length > 0) {
+            submitExam({ timedOut: true });
+        }
+    }, 5000);
 }
 
 /* ---------- Answering & navigation ---------- */
 function selectOption(optionKey) {
     if (isAnswerLocked()) return;
     userAnswers[currentQuestionIndex] = optionKey;
+    progressVersion++;
     saveExamState();
     renderQuestion(currentQuestionIndex);
     // renderQuestion rebuilds the buttons; put keyboard focus back on the chosen one.
@@ -746,6 +922,7 @@ function selectOption(optionKey) {
 function clearCurrentAnswer() {
     if (isAnswerLocked()) return;
     delete userAnswers[currentQuestionIndex];
+    progressVersion++;
     saveExamState();
     renderQuestion(currentQuestionIndex);
 }
@@ -765,7 +942,7 @@ function nextQuestion() {
 /* ---------- Submit & scoring ---------- */
 // The browser sends only what the student chose (as ORIGINAL option letters, since options are shuffled);
 // the server grades it and returns the score plus the key. Nothing is scored locally.
-async function fetchAndApplyAnswers() {
+function buildAnswersPayload() {
     const answers = {};
     examQuestions.forEach((q, idx) => {
         const chosen = userAnswers[idx];
@@ -773,6 +950,11 @@ async function fetchAndApplyAnswers() {
         const original = OPTION_KEYS.find((key) => (q.originalToDisplay || {})[key] === chosen);
         if (original) answers[q.id] = original;
     });
+    return answers;
+}
+
+async function fetchAndApplyAnswers() {
+    const answers = buildAnswersPayload();
 
     const data = await callAppsScript({
         action: 'submitExam',
@@ -797,7 +979,9 @@ async function fetchAndApplyAnswers() {
     };
 }
 
-function renderScoreSummary(summary) {
+function renderScoreSummary(summary, tagText = 'Exam Submitted') {
+    const tag = document.getElementById('result-tag');
+    if (tag) tag.textContent = tagText;
     document.getElementById('final-score-value').textContent = summary.score;
     document.getElementById('correct-count').textContent = summary.correctCount;
     document.getElementById('incorrect-count').textContent = summary.incorrectCount;
@@ -850,6 +1034,7 @@ async function submitExam({ autoSubmitted = false, timedOut = false } = {}) {
 
     try {
         const summary = await fetchAndApplyAnswers();
+        timeUpRetries = 0;
         isSubmitted = true;
         isSubmitting = false;
         stopExamTimer();
@@ -870,7 +1055,7 @@ async function submitExam({ autoSubmitted = false, timedOut = false } = {}) {
         isSubmitting = false;
         console.error('Failed to fetch answers on submit:', error);
 
-        if (['ATTEMPT_EXPIRED', 'LATE_SUBMISSION', 'INVALID_TOKEN'].includes(error.code)) {
+        if (['ATTEMPT_EXPIRED', 'ATTEMPT_RESET', 'LATE_SUBMISSION', 'INVALID_TOKEN'].includes(error.code)) {
             // The server will never accept this attempt: lock it, stop saving it, and do not offer a retry.
             attemptClosed = true;
             timeExpired = true;
@@ -882,8 +1067,9 @@ async function submitExam({ autoSubmitted = false, timedOut = false } = {}) {
             showErrorState(`Could not auto-submit exam after reopening (${error.message}).`,
                 { title: 'Unable to Submit Exam', statusText: 'Submit Failed' });
         } else if (timedOut || timeExpired) {
-            showErrorState(`Time is up, but the exam could not be submitted (${error.message}). Your answers are locked — retry to submit.`,
+            showErrorState(`Time is up, but the exam could not be submitted yet (${error.message}). Your answers are locked and it will retry automatically — or press Retry.`,
                 { title: 'Unable to Submit Exam', statusText: 'Submit Failed' });
+            scheduleTimeUpRetry();
         } else {
             showToast('Could not fetch answers from sheet. Please try submitting again.');
         }
